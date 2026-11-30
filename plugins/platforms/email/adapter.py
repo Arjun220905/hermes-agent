@@ -469,7 +469,7 @@ class EmailAdapter(BasePlatformAdapter):
     # Per-account seen-UID snapshot surviving adapter recreation: the reconnect watcher builds a FRESH
     # adapter per retry; without this connect(is_reconnect=True) would re-mark the mailbox seen and skip
     # mail that arrived during the outage. Keyed by address (multiplex runs several accounts); same-process only.
-    _seen_uids_snapshot: dict[str, set] = {}
+    _seen_uids_snapshot: dict[str, tuple[Optional[bytes], Optional[int], set]] = {}
     # Accounts already warned about a missing authserv_id pin. Per address, not per first connect: an account whose
     # first connect fails is brought up by the reconnect watcher (is_reconnect=True) and must still warn once.
     _missing_pin_warned: set = set()
@@ -504,6 +504,8 @@ class EmailAdapter(BasePlatformAdapter):
         self._authserv_id = (extra.get("authserv_id", "") or _get_secret("EMAIL_AUTHSERV_ID", "")).strip().lower()
         self._seen_uids: set = set()
         self._seen_uids_max: int = 2000   # cap to prevent unbounded memory growth
+        self._startup_seen_uidvalidity: Optional[bytes] = None
+        self._startup_seen_uid_cutoff: Optional[int] = None
         self._poll_task: Optional[asyncio.Task] = None
         self._last_fetch_failed, self._last_fetch_error = False, ""  # "checked, nothing new" vs "the check itself failed"
         # chat_id (sender email) -> last subject + message-id for threading
@@ -575,19 +577,18 @@ class EmailAdapter(BasePlatformAdapter):
         """Connection test + seen-UID baseline. Sets a fatal error and returns False on failure."""
         try:
             with self._inbox() as imap:
+                validity = self._selected_uidvalidity(imap)
                 snapshot = self._seen_uids_snapshot.get(self._address)
-                if is_reconnect and snapshot is not None:
-                    # Same-process reconnect: restore the previous adapter's baseline so mail that
-                    # arrived during the outage stays eligible for the next poll.
-                    self._seen_uids = set(snapshot)
-                    passed = "[Email] IMAP reconnect test passed. Restored %d seen UIDs; messages received during the outage will be processed."
-                else:  # first connect (or no snapshot): mark all existing messages seen
-                    status, data = imap.uid("search", None, "ALL")
-                    self._seen_uids.update(data[0].split() if status == "OK" and data and data[0] else ())
-                    passed = "[Email] IMAP connection test passed. %d existing messages skipped."
-                self._trim_seen_uids()
-                logger.info(passed, len(self._seen_uids))
-            self._seen_uids_snapshot[self._address] = set(self._seen_uids)
+                if is_reconnect and snapshot is not None and (not validity or not snapshot[0] or snapshot[0] == validity):
+                    self._startup_seen_uidvalidity, self._startup_seen_uid_cutoff, seen = snapshot
+                    self._seen_uids = set(seen)
+                    logger.info("[Email] Restored the in-process mailbox baseline after reconnect.")
+                else:
+                    if is_reconnect:
+                        logger.warning("[Email] No matching mailbox snapshot; unread mail received while disconnected may be included in the new baseline.")
+                    if self._establish_uid_baseline(imap, uidvalidity=validity) is None:
+                        raise imaplib.IMAP4.error("Could not establish the startup UID baseline")
+            self._save_uid_snapshot()
             return True
         except Exception as e:
             # Always set an explicit fatal code, else the gateway treats every failure as transient with zero
@@ -693,9 +694,8 @@ class EmailAdapter(BasePlatformAdapter):
         results = []
         try:
             with self._inbox() as imap:
-                status, data = imap.uid("search", None, "UNSEEN")
-                for uid in (data[0].split() if status == "OK" and data and data[0] else []):
-                    if uid in self._seen_uids:
+                for uid in self._eligible_unseen_uids(imap):
+                    if uid in self._seen_uids or self._is_startup_seen_uid(uid):
                         continue
                     header_status, header_data = imap.uid("fetch", uid, _PREAUTH_FETCH)
                     if header_status != "OK":
@@ -739,8 +739,108 @@ class EmailAdapter(BasePlatformAdapter):
             logger.error("[Email] IMAP fetch error: %s", e)
             self._last_fetch_failed, self._last_fetch_error = True, str(e)
         # Keep the reconnect snapshot current so a mid-outage adapter recreation does not re-dispatch messages already processed.
-        self._seen_uids_snapshot[self._address] = set(self._seen_uids)
+        self._save_uid_snapshot()
         return results
+
+    def _save_uid_snapshot(self) -> None:
+        self._seen_uids_snapshot[self._address] = (
+            self._startup_seen_uidvalidity, self._startup_seen_uid_cutoff, set(self._seen_uids)
+        )
+
+    def _eligible_unseen_uids(self, imap: imaplib.IMAP4) -> list[bytes]:
+        validity = self._selected_uidvalidity(imap)
+        if self._startup_seen_uidvalidity and validity and self._startup_seen_uidvalidity != validity:
+            # The server renumbered INBOX. Only publish the new boundary after a successful search.
+            self._establish_uid_baseline(imap, uidvalidity=validity)
+            return []
+        criteria = ("UNSEEN",)
+        if self._startup_seen_uid_cutoff is not None:
+            criteria = ("UID", f"{self._startup_seen_uid_cutoff + 1}:*", "UNSEEN")
+        status, data = imap.uid("search", None, *criteria)
+        return data[0].split() if status == "OK" and data and data[0] else []
+
+    def _establish_uid_baseline(
+        self,
+        imap: imaplib.IMAP4,
+        *,
+        uidvalidity: Optional[bytes] = None,
+    ) -> Optional[int]:
+        """Capture the selected mailbox's current UID high-water mark."""
+        if uidvalidity is None:
+            uidvalidity = self._selected_uidvalidity(imap)
+        try:
+            status, data = imap.uid("search", None, "ALL")
+        except Exception as e:
+            logger.error(
+                "[Email] Could not establish startup UID baseline: %s",
+                e,
+                exc_info=True,
+            )
+            return None
+        if status != "OK":
+            logger.error(
+                "[Email] UID SEARCH ALL failed establishing baseline: %s %s",
+                status,
+                data,
+            )
+            return None
+
+        startup_count = 0
+        startup_cutoff: Optional[int] = None
+        malformed_uids: set = set()
+        if not data:
+            logger.error("[Email] UID SEARCH ALL returned no baseline payload")
+            return None
+        uid_payload = data[0]
+        if uid_payload not in (b"", ""):
+            if uid_payload is None or not isinstance(uid_payload, (bytes, str)):
+                logger.error(
+                    "[Email] UID SEARCH ALL returned malformed baseline payload: %r",
+                    uid_payload,
+                )
+                return None
+            for uid in uid_payload.split():
+                startup_count += 1
+                try:
+                    numeric_uid = int(uid)
+                except (ValueError, TypeError):
+                    malformed_uids.add(uid)
+                    continue
+                startup_cutoff = (
+                    numeric_uid
+                    if startup_cutoff is None
+                    else max(startup_cutoff, numeric_uid)
+                )
+        self._startup_seen_uidvalidity = uidvalidity
+        self._startup_seen_uid_cutoff = startup_cutoff
+        self._seen_uids = malformed_uids
+        self._trim_seen_uids()
+        return startup_count
+
+    @staticmethod
+    def _selected_uidvalidity(imap: imaplib.IMAP4) -> Optional[bytes]:
+        """Return the selected mailbox UIDVALIDITY when the server exposes it."""
+        try:
+            _status, values = imap.response("UIDVALIDITY")
+        except (imaplib.IMAP4.error, OSError, ValueError):
+            return None
+        if not values:
+            return None
+        value = values[-1]
+        if isinstance(value, bytes):
+            return value
+        if isinstance(value, str):
+            return value.encode("ascii", errors="ignore")
+        return None
+
+    def _is_startup_seen_uid(self, uid: bytes) -> bool:
+        """Return True when *uid* was already present at adapter startup."""
+        if self._startup_seen_uid_cutoff is None:
+            return False
+        try:
+            return int(uid) <= self._startup_seen_uid_cutoff
+        except (ValueError, TypeError):
+            return False
 
     def _message_metadata(self, uid: bytes, msg: email_lib.message.Message) -> Optional[dict[str, Any]]:
         """Parse sender-facing headers and authentication without touching the MIME body."""
