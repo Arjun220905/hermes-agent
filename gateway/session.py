@@ -782,6 +782,7 @@ class _RouteChecks:
     canonical_id: Optional[str]  # compression tip (may equal session_id)
     is_stale: bool  # row already ended in state.db
     reset_reason: Optional[str]
+    tip_is_delegate_child: bool = False  # canonical_id (when it differs) is a subagent row no chat owns
 
 
 @dataclass
@@ -1002,11 +1003,15 @@ class SessionStore(
             sid = observed.session_id
             # A local or API route the authority holds by receipt is never stale: a stamped row is
             # reopened by its next admitted turn, never replaced (#140642).
+            tip = self._compression_tip_for_session_id(sid)
+            unbound = self._local_receipt_target(observed) is None and not self._api_bound(observed)
             checks = _RouteChecks(
-                sid, self._compression_tip_for_session_id(sid),
-                self._is_session_ended_in_db(sid) and self._local_receipt_target(observed) is None
-                and not self._api_bound(observed),
+                sid, tip,
+                self._is_session_ended_in_db(sid) and unbound,
                 self._route_reset_reason(observed),
+                # The heal below moves the route onto the tip, so a worker row that compressed while the
+                # route still named it is judged on its continuation, which inherits created_source.
+                bool(tip and tip != sid and unbound and self._is_delegate_child_in_db(tip)),
             )
         # Phase 2 (lock): apply the decisions to _entries.
         decision = self._apply_route_checks(session_key, checks, force_new, touch_activity, now, source)
@@ -1059,7 +1064,8 @@ class SessionStore(
                 entry, snapshot_sid, checks.canonical_id if checks else None
             )
             checked = entry.session_id == snapshot_sid
-            stale_hit = checked and checks.is_stale
+            stale_hit = (checked and checks.is_stale) or bool(
+                healed and checks.tip_is_delegate_child and entry.session_id == checks.canonical_id)
             reset_reason = checks.reset_reason if checked else None
             if stale_hit:
                 # Stale routing self-heal: drop the entry and fall through to recovery (reopens
